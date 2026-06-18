@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>claude agent zoo</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b1016; overflow: hidden;
+    font: 14px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: #cfe3f5; }
+  #hud { position: fixed; left: 16px; top: 12px; right: 16px; z-index: 10;
+    display: flex; align-items: center; gap: 14px; pointer-events: none; }
+  #hud h1 { font-size: 15px; margin: 0; letter-spacing: .14em; text-transform: uppercase;
+    color: #9be89b; font-weight: 700; }
+  #hud .sub { color: #6b8198; font-size: 12px; }
+  #status { display: flex; align-items: center; gap: 6px; margin-left: auto; color: #8aa0b6; font-size: 12px; }
+  #dot { width: 9px; height: 9px; border-radius: 50%; background: #ff6b6b; box-shadow: 0 0 8px #ff6b6b; }
+  #dot.on { background: #66f0a8; box-shadow: 0 0 8px #66f0a8; }
+  #legend { position: fixed; left: 16px; bottom: 12px; z-index: 10; display: flex; flex-wrap: wrap;
+    gap: 8px 14px; max-width: 70vw; color: #8aa0b6; font-size: 11px; pointer-events: none; }
+  #legend span { display: inline-flex; align-items: center; gap: 5px; }
+  #legend i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+  #empty { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
+    color: #5b7088; font-size: 15px; text-align: center; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <h1>🤖 claude agent zoo</h1>
+  <span class="sub" id="counts"></span>
+  <span id="status"><span id="dot"></span><span id="conn">connecting…</span></span>
+</div>
+<div id="legend"></div>
+<div id="empty">no agents on disk yet — start a Claude Code job and they'll wander in.</div>
+<canvas id="cv"></canvas>
+<script>
+const KINDS = {
+  reading:    { c: "#6cc6ff", e: "📖", v: "reading" },
+  searching:  { c: "#c79bff", e: "🔍", v: "searching" },
+  writing:    { c: "#ffd166", e: "✏️", v: "writing" },
+  running:    { c: "#66f0a8", e: "⚡", v: "running" },
+  delegating: { c: "#ff9ecb", e: "🛰️", v: "delegating" },
+  browsing:   { c: "#5fe0cf", e: "🌐", v: "browsing" },
+  asking:     { c: "#ffe08a", e: "❓", v: "awaiting you" },
+  casting:    { c: "#b9a6ff", e: "✨", v: "casting skill" },
+  thinking:   { c: "#9fb3c4", e: "💭", v: "thinking" },
+  sleeping:   { c: "#5d6f7e", e: "💤", v: "resting" },
+  stuck:      { c: "#ff6b6b", e: "⛔", v: "blocked" },
+};
+
+// build legend
+const leg = document.getElementById("legend");
+for (const [k, v] of Object.entries(KINDS)) {
+  const s = document.createElement("span");
+  s.innerHTML = `<i style="background:${v.c}"></i>${v.e} ${v.v}`;
+  leg.appendChild(s);
+}
+
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+let DPR = Math.min(2, window.devicePixelRatio || 1);
+let W = 0, H = 0;
+function resize() {
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+let agents = [];          // from server
+const sprites = new Map(); // id -> {x,y,tx,ty,phase}
+let mouse = { x: -1, y: -1 };
+cv.addEventListener("mousemove", (e) => { mouse.x = e.clientX; mouse.y = e.clientY; });
+cv.addEventListener("mouseleave", () => { mouse.x = mouse.y = -1; });
+
+// ---- live data via SSE (falls back to polling) ----
+function setConn(on) {
+  document.getElementById("dot").classList.toggle("on", on);
+  document.getElementById("conn").textContent = on ? "live" : "reconnecting…";
+}
+function ingest(snap) {
+  agents = snap.agents || [];
+  const working = agents.filter(a => a.state === "working").length;
+  const blocked = agents.filter(a => a.state === "blocked").length;
+  document.getElementById("counts").textContent =
+    `${agents.length} agents · ${working} working · ${blocked} blocked`;
+  document.getElementById("empty").style.display = agents.length ? "none" : "flex";
+}
+function connect() {
+  const es = new EventSource("/api/stream");
+  es.onopen = () => setConn(true);
+  es.onmessage = (m) => { try { ingest(JSON.parse(m.data)); setConn(true); } catch {} };
+  es.onerror = () => { setConn(false); es.close(); setTimeout(connect, 1500); };
+}
+connect();
+
+// ---- layout ----
+function layout() {
+  const n = agents.length || 1;
+  const padTop = 64, padBot = 64, padX = 24;
+  const availW = W - padX * 2, availH = H - padTop - padBot;
+  // choose columns so cells stay near a nice aspect ratio
+  let cols = Math.max(1, Math.round(Math.sqrt(n * (availW / Math.max(1, availH)) * 0.7)));
+  cols = Math.min(cols, n, 6);
+  const rows = Math.ceil(n / cols);
+  const cw = availW / cols, ch = availH / rows;
+  const slots = [];
+  for (let i = 0; i < n; i++) {
+    const r = Math.floor(i / cols), c = i % cols;
+    const inRow = Math.min(cols, n - r * cols);
+    const rowW = inRow * cw, offX = padX + (availW - rowW) / 2;
+    slots.push({ x: offX + c * cw + cw / 2, y: padTop + r * ch + ch / 2, w: cw, h: ch });
+  }
+  return slots;
+}
+
+// ---- drawing helpers ----
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function clip(s) { return s && s.length > 26 ? s.slice(0, 25) + "…" : (s || ""); }
+
+function drawFace(cx, cy, sw, sh, kind, t, phase) {
+  // eyes + mouth that express the current activity
+  const ex = sw * 0.22, ey = -sh * 0.06, er = Math.max(2.2, sw * 0.045);
+  ctx.fillStyle = "#0b1016";
+  const blink = (Math.sin(t * 1.7 + phase) > 0.96) ? 0.15 : 1; // occasional blink
+  function eye(dx, look) {
+    ctx.save();
+    ctx.translate(cx + dx, cy + ey);
+    ctx.beginPath();
+    ctx.ellipse(0, 0, er, er * blink, 0, 0, Math.PI * 2);
+    ctx.fill();
+    if (look !== null && blink > 0.5) {
+      ctx.fillStyle = "#dff7ff";
+      ctx.beginPath(); ctx.arc(look, -er * 0.2, er * 0.35, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#0b1016";
+    }
+    ctx.restore();
+  }
+  let look = 0;
+  if (kind === "reading") look = Math.sin(t * 2.4) * er * 0.5;
+  if (kind === "searching") look = Math.cos(t * 3) * er * 0.6;
+  if (kind === "thinking" || kind === "delegating") look = er * 0.4;
+
+  if (kind === "sleeping") {
+    // closed eyes ^ ^
+    ctx.strokeStyle = "#0b1016"; ctx.lineWidth = Math.max(1.6, sw * 0.02);
+    for (const dx of [-ex, ex]) {
+      ctx.beginPath();
+      ctx.moveTo(cx + dx - er, cy + ey); ctx.quadraticCurveTo(cx + dx, cy + ey + er, cx + dx + er, cy + ey);
+      ctx.stroke();
+    }
+  } else {
+    eye(-ex, look); eye(ex, look);
+  }
+
+  // mouth
+  ctx.strokeStyle = "#0b1016"; ctx.lineWidth = Math.max(1.6, sw * 0.022); ctx.fillStyle = "#0b1016";
+  const my = cy + sh * 0.2;
+  ctx.beginPath();
+  if (kind === "stuck") { // worried wavy
+    ctx.moveTo(cx - ex, my + 4);
+    ctx.quadraticCurveTo(cx, my - 4, cx + ex, my + 4);
+  } else if (kind === "asking") { // small o
+    ctx.arc(cx, my, sw * 0.06, 0, Math.PI * 2);
+  } else if (kind === "sleeping") { // tiny line
+    ctx.moveTo(cx - ex * 0.4, my); ctx.lineTo(cx + ex * 0.4, my);
+  } else if (kind === "running" || kind === "writing") { // open happy
+    ctx.arc(cx, my - 2, sw * 0.12, 0.15 * Math.PI, 0.85 * Math.PI);
+  } else { // gentle smile
+    ctx.moveTo(cx - ex * 0.7, my);
+    ctx.quadraticCurveTo(cx, my + sh * 0.12, cx + ex * 0.7, my);
+  }
+  ctx.stroke();
+}
+
+function particles(cx, bodyTop, bodyBot, w, kind, t, color) {
+  ctx.save();
+  ctx.font = `${Math.round(w * 0.12)}px ui-monospace, monospace`;
+  ctx.textAlign = "center";
+  const chars = "{}<>/=;()";
+  if (kind === "running") {
+    for (let k = 0; k < 4; k++) {
+      const p = ((t * 38 + k * 26) % 70) / 70;
+      ctx.globalAlpha = 0.7 * (1 - p);
+      ctx.fillStyle = color;
+      ctx.fillText(chars[(k * 3 + Math.floor(t)) % chars.length], cx + (k - 1.5) * w * 0.16, bodyTop - p * 40);
+    }
+  } else if (kind === "writing") {
+    for (let k = 0; k < 5; k++) {
+      const a = t * 2 + k * 1.3, rad = w * 0.34 + Math.sin(a) * 4;
+      ctx.globalAlpha = 0.6 + 0.3 * Math.sin(a * 2);
+      ctx.fillStyle = "#ffe9a8";
+      ctx.fillText("✦", cx + Math.cos(a) * rad, bodyTop + Math.sin(a) * 8 - 6);
+    }
+  } else if (kind === "searching") {
+    const a = t * 2.2, rad = w * 0.3;
+    ctx.font = `${Math.round(w * 0.2)}px serif`;
+    ctx.fillText("🔍", cx + Math.cos(a) * rad, bodyTop - 14 + Math.sin(a) * rad * 0.5);
+  } else if (kind === "delegating") {
+    ctx.font = `${Math.round(w * 0.14)}px serif`;
+    for (let k = 0; k < 3; k++) {
+      const a = t * 1.6 + (k * Math.PI * 2) / 3;
+      ctx.globalAlpha = 0.9;
+      ctx.fillText("🛰️", cx + Math.cos(a) * w * 0.42, (bodyTop + bodyBot) / 2 + Math.sin(a) * w * 0.24);
+    }
+  } else if (kind === "thinking") {
+    ctx.fillStyle = "#9fb3c4";
+    for (let k = 0; k < 3; k++) {
+      ctx.globalAlpha = 0.4 + 0.5 * Math.max(0, Math.sin(t * 3 - k));
+      ctx.beginPath(); ctx.arc(cx + w * 0.28 + k * 9, bodyTop - 10 - k * 7, 2.5 + k, 0, Math.PI * 2); ctx.fill();
+    }
+  } else if (kind === "sleeping") {
+    ctx.fillStyle = "#7d92a6";
+    for (let k = 0; k < 3; k++) {
+      const p = ((t * 20 + k * 33) % 100) / 100;
+      ctx.globalAlpha = 0.8 * (1 - p);
+      ctx.font = `${Math.round(w * (0.1 + k * 0.04))}px serif`;
+      ctx.fillText("z", cx + w * 0.26 + p * 18, bodyTop - 6 - p * 34);
+    }
+  } else if (kind === "casting") {
+    for (let k = 0; k < 6; k++) {
+      const a = t * 3 + k, rad = w * 0.2 + (t * 26 + k * 14) % 40;
+      ctx.globalAlpha = Math.max(0, 1 - ((t * 26 + k * 14) % 40) / 40);
+      ctx.fillStyle = "#d9c8ff";
+      ctx.fillText("✶", cx + Math.cos(a) * rad, (bodyTop + bodyBot) / 2 + Math.sin(a) * rad * 0.6);
+    }
+  } else if (kind === "browsing") {
+    ctx.font = `${Math.round(w * 0.2)}px serif`;
+    ctx.fillText("🌐", cx, bodyTop - 12 + Math.sin(t * 3) * 4);
+  } else if (kind === "asking") {
+    ctx.fillStyle = "#ffe08a";
+    ctx.font = `${Math.round(w * 0.26)}px serif`;
+    ctx.fillText("❓", cx, bodyTop - 12 + Math.abs(Math.sin(t * 4)) * -10);
+  } else if (kind === "stuck") {
+    ctx.fillStyle = "#ff8a8a";
+    ctx.font = `${Math.round(w * 0.26)}px serif`;
+    ctx.globalAlpha = 0.6 + 0.4 * Math.sin(t * 10);
+    ctx.fillText("❗", cx, bodyTop - 12);
+  }
+  ctx.restore();
+}
+
+function drawAgent(a, s, t) {
+  const K = KINDS[a.kind] || KINDS.thinking;
+  const cell = Math.min(s.w, s.h);
+  const w = Math.max(74, Math.min(120, cell * 0.5)); // body width
+  const h = w * 1.12;
+  const fresh = a.ageMs < 12000;                      // recently active → energetic
+  let bob = 0, shake = 0;
+  if (a.kind === "stuck") shake = Math.sin(t * 22) * 2.2;
+  else if (a.kind === "sleeping") bob = Math.sin(t * 1.1 + s.phase) * 2;
+  else bob = Math.sin(t * (fresh ? 4 : 2) + s.phase) * (fresh ? 5 : 2.5);
+
+  const cx = s.x + shake, cy = s.y - 8 + bob;
+  const bx = cx - w / 2, by = cy - h / 2;
+
+  // shadow
+  ctx.save();
+  ctx.fillStyle = "rgba(0,0,0,.35)";
+  ctx.beginPath(); ctx.ellipse(cx, by + h + 12, w * 0.34, 6, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  // legs + arms
+  ctx.strokeStyle = "#3f5566"; ctx.lineWidth = Math.max(2.5, w * 0.05); ctx.lineCap = "round";
+  const swing = Math.sin(t * (fresh ? 6 : 2)) * (fresh ? 5 : 2);
+  ctx.beginPath(); ctx.moveTo(cx - w * 0.22, by + h); ctx.lineTo(cx - w * 0.22, by + h + 12 + swing); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx + w * 0.22, by + h); ctx.lineTo(cx + w * 0.22, by + h + 12 - swing); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(bx, by + h * 0.5); ctx.lineTo(bx - 11, by + h * 0.5 + (a.kind==="running"?swing*1.5:6)); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(bx + w, by + h * 0.5); ctx.lineTo(bx + w + 11, by + h * 0.5 - (a.kind==="running"?swing*1.5:6)); ctx.stroke();
+
+  // body (BMO)
+  const glow = fresh ? 26 : 8;
+  ctx.save();
+  ctx.shadowColor = K.c; ctx.shadowBlur = glow;
+  ctx.fillStyle = "#4fb9a6";                 // BMO teal
+  rr(bx, by, w, h, w * 0.16); ctx.fill();
+  ctx.restore();
+  // subtle inner edge
+  ctx.strokeStyle = "rgba(0,0,0,.18)"; ctx.lineWidth = 1.5;
+  rr(bx, by, w, h, w * 0.16); ctx.stroke();
+
+  // screen
+  const sw = w * 0.72, sh = h * 0.46, sx = cx - sw / 2, sy = by + h * 0.12;
+  ctx.fillStyle = "#0e1a18"; rr(sx, sy, sw, sh, 8); ctx.fill();
+  // screen tint by activity
+  ctx.save(); ctx.globalAlpha = 0.16; ctx.fillStyle = K.c; rr(sx, sy, sw, sh, 8); ctx.fill(); ctx.restore();
+  // scanline shimmer when fresh
+  if (fresh) {
+    ctx.save(); rr(sx, sy, sw, sh, 8); ctx.clip();
+    const ly = sy + ((t * 60) % sh);
+    ctx.fillStyle = "rgba(255,255,255,.05)"; ctx.fillRect(sx, ly, sw, 8); ctx.restore();
+  }
+  drawFace(cx, sy + sh / 2, sw, sh, a.kind, t, s.phase);
+
+  // BMO buttons / d-pad
+  ctx.fillStyle = "#2c8475";
+  ctx.beginPath(); ctx.arc(cx - w * 0.18, by + h * 0.74, w * 0.05, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#d05b8c";
+  ctx.beginPath(); ctx.arc(cx + w * 0.18, by + h * 0.72, w * 0.045, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#e8c14a";
+  ctx.beginPath(); ctx.arc(cx + w * 0.27, by + h * 0.78, w * 0.045, 0, Math.PI * 2); ctx.fill();
+
+  // activity particles / icons
+  particles(cx, by - 2, by + h, w, a.kind, t, K.c);
+
+  // labels
+  ctx.textAlign = "center";
+  ctx.fillStyle = K.c; ctx.font = "600 12px ui-monospace, monospace";
+  const actLabel = a.action ? `${a.action.tool}${a.action.target ? " " + a.action.target : ""}` : K.v;
+  ctx.fillText(K.e + " " + clip(actLabel), cx, by + h + 30);
+  ctx.fillStyle = "#7d93a8"; ctx.font = "11px ui-monospace, monospace";
+  ctx.fillText(clip(a.intent || a.detail || ""), cx, by + h + 46);
+  // agent-type chip
+  ctx.fillStyle = "#56708a"; ctx.font = "10px ui-monospace, monospace";
+  ctx.fillText(`[${a.agentType}] ${a.id}`, cx, by - h * 0.18 - 6);
+
+  // store hit box
+  s.hit = { x: bx - 12, y: by - 16, w: w + 24, h: h + 64 };
+}
+
+function drawTooltip(a, mx, my) {
+  const lines = [
+    `${a.agentType} · ${a.id} · ${a.state}/${a.tempo}`,
+    a.action ? `now: ${a.action.tool} ${a.action.target || ""}` : `now: ${(KINDS[a.kind]||{}).v || a.kind}`,
+    a.intent ? `intent: ${a.intent}` : "",
+    a.detail ? `detail: ${a.detail}` : "",
+    a.inFlightTasks ? `in-flight: ${a.inFlightTasks} (${a.inFlightKinds.join(", ")})` : "",
+    a.subagents && a.subagents.length ? `subagents: ${a.subagents.map(s => s.tool).join(", ")}` : "",
+    a.lastText ? `“${a.lastText}”` : "",
+  ].filter(Boolean);
+  ctx.font = "11px ui-monospace, monospace";
+  const pad = 10, lh = 16;
+  let bw = 0;
+  const wrapped = [];
+  for (const ln of lines) {
+    // simple wrap at ~64 chars
+    let s = ln;
+    while (s.length > 66) { wrapped.push(s.slice(0, 66)); s = "  " + s.slice(66); }
+    wrapped.push(s);
+  }
+  for (const ln of wrapped) bw = Math.max(bw, ctx.measureText(ln).width);
+  bw += pad * 2;
+  const bh = wrapped.length * lh + pad * 2;
+  let x = Math.min(mx + 16, W - bw - 8), y = Math.min(my + 16, H - bh - 8);
+  ctx.fillStyle = "rgba(8,14,20,.95)"; ctx.strokeStyle = (KINDS[a.kind]||KINDS.thinking).c;
+  ctx.lineWidth = 1.5; rr(x, y, bw, bh, 8); ctx.fill(); ctx.stroke();
+  ctx.textAlign = "left";
+  wrapped.forEach((ln, i) => {
+    ctx.fillStyle = i === 0 ? (KINDS[a.kind]||KINDS.thinking).c : "#bcd0e3";
+    ctx.fillText(ln, x + pad, y + pad + 12 + i * lh);
+  });
+}
+
+// ---- main loop ----
+let start = performance.now();
+function frame(now) {
+  const t = (now - start) / 1000;
+  ctx.clearRect(0, 0, W, H);
+  // subtle starfield
+  ctx.fillStyle = "#0b1016"; ctx.fillRect(0, 0, W, H);
+
+  const slots = layout();
+  // sync sprites
+  const seen = new Set();
+  agents.forEach((a, i) => {
+    seen.add(a.id);
+    let sp = sprites.get(a.id);
+    if (!sp) { sp = { phase: Math.random() * 6.28 }; sprites.set(a.id, sp); }
+    const slot = slots[i];
+    sp.tx = slot.x; sp.ty = slot.y; sp.w = slot.w; sp.h = slot.h;
+    if (sp.x === undefined) { sp.x = slot.x; sp.y = -40; } // glide in from top
+    sp.x += (sp.tx - sp.x) * 0.08;
+    sp.y += (sp.ty - sp.y) * 0.08;
+  });
+  for (const id of [...sprites.keys()]) if (!seen.has(id)) sprites.delete(id);
+
+  // draw, working agents on top
+  const order = agents.map((a, i) => i).sort((i, j) => (agents[j].state === "working") - (agents[i].state === "working"));
+  let hover = null;
+  for (const i of order) {
+    const a = agents[i], sp = sprites.get(a.id);
+    if (!sp) continue;
+    const slot = { x: sp.x, y: sp.y, w: sp.w, h: sp.h, phase: sp.phase };
+    drawAgent(a, slot, t);
+    sp.hit = slot.hit;
+    if (mouse.x >= 0 && slot.hit &&
+        mouse.x >= slot.hit.x && mouse.x <= slot.hit.x + slot.hit.w &&
+        mouse.y >= slot.hit.y && mouse.y <= slot.hit.y + slot.hit.h) hover = a;
+  }
+  if (hover) drawTooltip(hover, mouse.x, mouse.y);
+
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
