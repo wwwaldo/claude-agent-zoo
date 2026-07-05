@@ -24,6 +24,28 @@
   canvas { display: block; width: 100vw; height: 100vh; }
   #empty { position: fixed; inset: 0; display: none; align-items: center; justify-content: center;
     color: #5b7088; font-size: 15px; text-align: center; }
+  /* clood-locks board (mirrors the `clood-locks` CLI grid) */
+  #locks { position: fixed; right: 16px; top: 44px; z-index: 11; width: 212px; display: none;
+    background: rgba(8,14,20,.82); border: 1px solid #1d2a36; border-radius: 10px;
+    padding: 10px 11px; backdrop-filter: blur(4px); pointer-events: auto; }
+  #locks .lk-head { color: #9be89b; font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
+    margin-bottom: 9px; display: flex; gap: 7px; align-items: baseline; }
+  #locks .lk-head span { color: #6b8198; font-size: 10px; letter-spacing: 0; margin-left: auto; }
+  #lk-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; }
+  .lk-cell { position: relative; aspect-ratio: 1; border-radius: 5px; display: flex;
+    align-items: center; justify-content: center; font-size: 11px; font-weight: 600;
+    color: #46596b; background: #111c26; border: 1px solid #1e2c39; cursor: default;
+    transition: transform .12s ease; }
+  .lk-cell.taken { color: #0b1016; background: #66f0a8; border-color: #66f0a8;
+    box-shadow: 0 0 9px rgba(102,240,168,.5); }
+  .lk-cell.taken:hover { transform: scale(1.12); }
+  .lk-cell .lk-em { position: absolute; top: -7px; right: -5px; font-size: 11px;
+    filter: drop-shadow(0 0 2px #0b1016); }
+  #lk-foot { margin-top: 9px; color: #5b7088; font-size: 10px; line-height: 1.5; }
+  #lk-tip { position: fixed; z-index: 30; pointer-events: none; display: none; max-width: 264px;
+    background: rgba(8,14,20,.96); border: 1px solid #2c8475; border-radius: 8px;
+    padding: 7px 9px; font-size: 11px; line-height: 1.5; color: #bcd0e3;
+    font-family: ui-monospace, monospace; }
 </style>
 </head>
 <body>
@@ -33,6 +55,12 @@
   <span id="status"><span id="dot"></span><span id="conn">connecting…</span></span>
 </div>
 <div id="legend"></div>
+<div id="locks">
+  <div class="lk-head">🔒 clood locks <span id="lk-count"></span></div>
+  <div id="lk-grid"></div>
+  <div id="lk-foot"></div>
+</div>
+<div id="lk-tip"></div>
 <div id="empty">no agents on disk yet — start a Claude Code job and they'll wander in.</div>
 <canvas id="cv"></canvas>
 <script>
@@ -72,6 +100,7 @@ window.addEventListener("resize", resize);
 resize();
 
 let agents = [];          // from server
+let locks = [], lockStats = null, evictions = []; // clood-locks board, from server
 const sprites = new Map(); // id -> {x,y,tx,ty,phase}
 let mouse = { x: -1, y: -1 };
 cv.addEventListener("mousemove", (e) => { mouse.x = e.clientX; mouse.y = e.clientY; });
@@ -84,11 +113,73 @@ function setConn(on) {
 }
 function ingest(snap) {
   agents = snap.agents || [];
+  locks = snap.locks || [];
+  lockStats = snap.lockStats || null;
+  evictions = snap.evictions || [];
   const working = agents.filter(a => a.state === "working").length;
   const blocked = agents.filter(a => a.state === "blocked").length;
   document.getElementById("counts").textContent =
     `${agents.length} agents · ${working} working · ${blocked} blocked`;
   document.getElementById("empty").style.display = agents.length ? "none" : "flex";
+  renderLocks();
+}
+
+// ---- clood-locks board ----
+function fmtDur(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return s + "s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + "m " + (s % 60) + "s";
+  const h = Math.floor(m / 60);
+  return h + "h " + (m % 60) + "m";
+}
+function esc(s) { return String(s).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])); }
+
+const lkTip = () => document.getElementById("lk-tip");
+function showLockTip(e, lk, ag) {
+  const lines = [
+    `lock ${lk.n} · ${lk.owner || "?"}`,
+    lk.task ? `task: ${lk.task}` : "",
+    lk.dirs ? `dirs: ${lk.dirs}` : "",
+    lk.job ? `job: ${lk.job}${ag ? " → " + (KINDS[ag.kind] || {}).e + " on screen" : ""}` : "",
+    lk.since ? `held: ${fmtDur(Date.now() - lk.since)}` : "",
+  ].filter(Boolean);
+  const tip = lkTip();
+  tip.innerHTML = lines.map((l, i) => `<div${i === 0 ? ' style="color:#9be89b"' : ""}>${esc(l)}</div>`).join("");
+  tip.style.display = "block";
+  tip.style.left = Math.min(e.clientX + 14, window.innerWidth - 276) + "px";
+  tip.style.top = Math.min(e.clientY + 14, window.innerHeight - 96) + "px";
+}
+function hideLockTip() { lkTip().style.display = "none"; }
+
+function renderLocks() {
+  const panel = document.getElementById("locks");
+  if (!lockStats || !lockStats.total) { panel.style.display = "none"; return; }
+  panel.style.display = "block";
+  document.getElementById("lk-count").textContent = `${lockStats.taken}/${lockStats.total} held`;
+  const grid = document.getElementById("lk-grid");
+  grid.innerHTML = "";
+  for (const lk of locks) {
+    const el = document.createElement("div");
+    el.className = "lk-cell" + (lk.taken ? " taken" : "");
+    el.textContent = lk.n;
+    if (lk.taken) {
+      // link the lock to its BMO by job id → show what that agent is doing right now
+      const ag = agents.find(a => a.id === lk.job);
+      if (ag) {
+        const em = (KINDS[ag.kind] || {}).e;
+        if (em) { const s = document.createElement("span"); s.className = "lk-em"; s.textContent = em; el.appendChild(s); }
+      }
+      el.addEventListener("mousemove", (ev) => showLockTip(ev, lk, ag));
+      el.addEventListener("mouseleave", hideLockTip);
+    }
+    grid.appendChild(el);
+  }
+  const foot = document.getElementById("lk-foot");
+  if (evictions.length) {
+    const e = evictions[0];
+    foot.textContent = `last evict: lock ${e.lock} · ${e.reason} · held ${fmtDur((e.age_seconds || 0) * 1000)}`;
+  } else foot.textContent = "";
 }
 function connect() {
   const es = new EventSource("/api/stream");
@@ -338,6 +429,10 @@ function drawTooltip(a, mx, my) {
     a.detail ? `detail: ${a.detail}` : "",
     a.inFlightTasks ? `in-flight: ${a.inFlightTasks} (${a.inFlightKinds.join(", ")})` : "",
     a.subagents && a.subagents.length ? `subagents: ${a.subagents.map(s => s.tool).join(", ")}` : "",
+    (() => { const h = locks.filter(l => l.taken && l.job === a.id);
+      if (!h.length) return "";
+      const ds = h.map(l => l.dirs).filter(Boolean).join(", ");
+      return `🔒 holds lock ${h.map(l => l.n).join(", ")}${ds ? " · " + ds : ""}`; })(),
     a.lastText ? `“${a.lastText}”` : "",
   ].filter(Boolean);
   ctx.font = "11px ui-monospace, monospace";

@@ -18,6 +18,7 @@ const HOME = os.homedir();
 const CLAUDE = path.join(HOME, ".claude");
 const JOBS_DIR = path.join(CLAUDE, "jobs");
 const PROJECTS_DIR = path.join(CLAUDE, "projects");
+const LOCKS_DIR = path.join(HOME, "clood-locks"); // the 15 filesystem "clood locks"
 const PORT = Number(process.env.PORT || 4317);
 const TAIL_BYTES = 160 * 1024; // how much of each transcript tail to scan
 
@@ -219,7 +220,28 @@ function demoSnapshot() {
       target: "git push", intent: "ship the dark-mode toggle", ageMs: 720000,
       detail: "merged PR #214 into main" }),
   ];
-  return { now, agents };
+  // synthetic clood-locks board: a few held (linked to demo agents by job id),
+  // the rest open — so the demo shows the panel without any real ~/clood-locks data.
+  const held = { 1: "a1b2c3d4", 2: "e5f6a7b8", 3: "55667788", 7: "abcd1234" };
+  const tasks = {
+    1: "fix the flaky checkout test", 2: "add OAuth refresh-token rotation",
+    3: "refactor the billing module", 7: "deploy the staging worker",
+  };
+  const dirs = {
+    1: "~/shop/tests/checkout", 2: "~/shop/auth",
+    3: "~/shop/billing", 7: "~/infra/staging",
+  };
+  const locks = [];
+  for (let n = 1; n <= 15; n++) {
+    const job = held[n];
+    locks.push(job
+      ? { n, taken: true, owner: "clood", job, pid: String(40000 + n), task: tasks[n],
+          dirs: dirs[n] || "", host: "demo", since: now - (n * 60000 + 90000), heldMs: n * 60000 + 90000 }
+      : { n, taken: false, owner: "", job: "", pid: "", task: "", dirs: "", host: "", since: 0, heldMs: 0 });
+  }
+  const evictions = [{ evicted_at: "demo", lock: 9, owner: "clood", job: "cafef00d",
+    task: "build clood eviction enforcement", host: "demo", age_seconds: 3766, reason: "age" }];
+  return { now, agents, locks, lockStats: { open: 11, taken: 4, total: 15 }, evictions };
 }
 
 // Per-agent freshness, tracked on the SERVER clock. In-transcript timestamps are
@@ -276,7 +298,75 @@ function buildSnapshot() {
   // working, then the rest — tie-broken by most-recent activity.
   const rank = (a) => (a.kind === "stuck" ? 0 : a.ageMs < FRESH_MS ? 1 : a.state === "working" ? 2 : 3);
   agents.sort((a, b) => rank(a) - rank(b) || a.ageMs - b.ageMs);
-  return { now, agents };
+  const lk = readLocks();
+  return { now, agents, locks: lk.locks, lockStats: lk.stats, evictions: lk.evictions };
+}
+
+// ---------- clood locks (~/clood-locks) --------------------------------------
+// 15 filesystem locks, one per concurrent "clood". Each is either lock-N.open
+// (free) or lock-N.taken (held). A .taken file carries a tiny "key: value" stamp
+// (owner/job/pid/task/dirs/since/host). The `job` field is the Claude Code job id —
+// the SAME id the zoo uses for each agent — so a held lock links back to a BMO.
+
+function parseStamp(text) {
+  const out = {};
+  for (const line of text.split("\n")) {
+    const i = line.indexOf(":");
+    if (i < 0) continue;
+    out[line.slice(0, i).trim()] = line.slice(i + 1).trim();
+  }
+  return out;
+}
+
+// The `dirs:` stamp holds absolute paths (comma-separated); shorten HOME to ~ for
+// display so the panel stays readable.
+function tildifyDirs(v) {
+  if (!v) return "";
+  return v.split(",").map((s) => {
+    s = s.trim();
+    if (s === HOME) return "~";
+    if (s.startsWith(HOME + "/")) return "~" + s.slice(HOME.length);
+    return s;
+  }).filter(Boolean).join(", ");
+}
+
+function readLocks() {
+  let names;
+  try { names = fs.readdirSync(LOCKS_DIR); }
+  catch { return { locks: [], stats: { open: 0, taken: 0, total: 0 }, evictions: [] }; }
+  const now = Date.now();
+  const byNum = new Map();
+  for (const name of names) {
+    const m = /^lock-(\d+)\.(open|taken)$/.exec(name);
+    if (!m) continue;
+    const n = Number(m[1]);
+    const taken = m[2] === "taken";
+    let stamp = {};
+    if (taken) {
+      try { stamp = parseStamp(fs.readFileSync(path.join(LOCKS_DIR, name), "utf8")); } catch {}
+    }
+    const since = stamp.since ? Date.parse(stamp.since) : 0;
+    byNum.set(n, {
+      n, taken,
+      owner: stamp.owner || "",
+      job: stamp.job || "",
+      pid: stamp.pid || "",
+      task: stamp.task || "",
+      dirs: tildifyDirs(stamp.dirs),      // subdir(s) this clood locked (~-shortened, comma-separated)
+      host: stamp.host || "",
+      since,                              // epoch ms (so the client can show a live age)
+      heldMs: since ? now - since : 0,
+    });
+  }
+  const locks = [...byNum.values()].sort((a, b) => a.n - b.n);
+  const taken = locks.filter((l) => l.taken).length;
+  // recent evictions — last few lines of the append-only JSON log, newest first
+  let evictions = [];
+  try {
+    const lines = fs.readFileSync(path.join(LOCKS_DIR, "evictions.log"), "utf8").split("\n").filter(Boolean);
+    evictions = lines.slice(-5).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean).reverse();
+  } catch {}
+  return { locks, stats: { open: locks.length - taken, taken, total: locks.length }, evictions };
 }
 
 // ---------- http server ------------------------------------------------------

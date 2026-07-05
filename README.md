@@ -17,6 +17,7 @@ It reads Claude Code's own on-disk state — nothing is mocked:
 | `~/.claude/jobs/<id>/state.json` | high-level status: `state` (working/done/blocked), `tempo`, `detail`, in-flight task count/kinds, intent |
 | `~/.claude/projects/<cwd>/<sessionId>.jsonl` | the event stream — the **latest `tool_use`** is what the agent is doing this second (Read/Bash/Edit/Grep/…). `isSidechain` marks subagent activity |
 | `~/.claude/teams/session-*/config.json` | team membership |
+| `~/clood-locks/lock-N.{open,taken}` | the 15 concurrency "clood locks"; a held lock's stamp carries the `job` id, which links it to the BMO holding it |
 
 ## Run
 
@@ -38,6 +39,18 @@ subagents, last thought).
 A bright glow + scanline + bouncier motion means the agent was active in the last
 few seconds. Calm/dim means it's been quiet for a while. Done agents close their
 eyes and drift off with `z`'s.
+
+## Clood locks
+
+The top-right panel mirrors the `clood-locks` board — the 15 filesystem locks under
+`~/clood-locks/` that gate concurrent "cloods". Held locks glow green; the header
+shows `N/15 held` and the footer shows the most recent auto-eviction.
+
+The link to the zoo is the lock's `job` stamp: it's the **same Claude Code job id**
+the zoo keys each agent on. So a held lock overlays the live activity emoji of the
+BMO holding it, hovering it shows owner · task · live held-age (and "→ on screen"
+when that BMO is visible), and a BMO's own tooltip gains a `🔒 holds lock N` line.
+The panel hides itself when there is no `~/clood-locks` data.
 
 ## How it works
 
